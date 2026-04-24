@@ -1,8 +1,10 @@
 import os
+import platform
 
-# Important for Mac + Homebrew ODBC driver
-os.environ["ODBCSYSINI"] = "/opt/homebrew/etc"
-os.environ["ODBCINSTINI"] = "odbcinst.ini"
+# Mac + Homebrew ODBC paths — only apply on macOS, not inside Docker/Linux
+if platform.system() == "Darwin":
+    os.environ.setdefault("ODBCSYSINI", "/opt/homebrew/etc")
+    os.environ.setdefault("ODBCINSTINI", "odbcinst.ini")
 
 from urllib.parse import quote_plus
 
@@ -11,6 +13,10 @@ import streamlit as st
 import plotly.express as px
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
+
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier
+from sklearn.metrics import mean_absolute_error, r2_score, accuracy_score, classification_report
 
 
 # ---------------------------------------------------------
@@ -47,16 +53,15 @@ def get_engine():
     database = os.getenv("AZURE_SQL_DATABASE")
     username = os.getenv("AZURE_SQL_USERNAME")
     password = os.getenv("AZURE_SQL_PASSWORD")
-    driver = os.getenv("AZURE_SQL_DRIVER", "ODBC Driver 18 for SQL Server")
+    driver = os.getenv("AZURE_SQL_DRIVER", "ODBC Driver 17 for SQL Server")
 
     if not all([server, database, username, password]):
         st.error("Missing Azure SQL connection details in .env file.")
         st.stop()
 
-    # Azure SQL works best with full server name and tcp port
     if not server.endswith(".database.windows.net"):
         st.error(
-            "AZURE_SQL_SERVER should be the full server name, like: "
+            "AZURE_SQL_SERVER should be the full server name, for example: "
             "your-server-name.database.windows.net"
         )
         st.stop()
@@ -69,15 +74,17 @@ def get_engine():
         f"PWD={password};"
         "Encrypt=yes;"
         "TrustServerCertificate=no;"
-        "Connection Timeout=60;"
-        "LoginTimeout=60;"
+        "Connection Timeout=120;"
+        "LoginTimeout=120;"
     )
 
     return create_engine(
         f"mssql+pyodbc:///?odbc_connect={params}",
         fast_executemany=True,
         pool_pre_ping=True,
-        pool_recycle=300
+        pool_recycle=180,
+        pool_size=1,
+        max_overflow=0
     )
 
 
@@ -409,87 +416,114 @@ def clean_transactions_uploaded(file) -> pd.DataFrame:
     return df[expected_cols]
 
 
+# ---------------------------------------------------------
+# Safer SQL Table Recreation
+# ---------------------------------------------------------
 def recreate_sql_tables():
-    create_table_sql = """
-    DROP TABLE IF EXISTS dbo.Transactions;
-    DROP TABLE IF EXISTS dbo.Products;
-    DROP TABLE IF EXISTS dbo.Households;
+    create_table_statements = [
+        """
+        IF OBJECT_ID('dbo.Transactions', 'U') IS NOT NULL
+            DROP TABLE dbo.Transactions
+        """,
+        """
+        IF OBJECT_ID('dbo.Products', 'U') IS NOT NULL
+            DROP TABLE dbo.Products
+        """,
+        """
+        IF OBJECT_ID('dbo.Households', 'U') IS NOT NULL
+            DROP TABLE dbo.Households
+        """,
+        """
+        CREATE TABLE dbo.Households (
+            HSHD_NUM INT NOT NULL PRIMARY KEY,
+            LOYALTY_FLAG VARCHAR(10),
+            AGE_RANGE VARCHAR(100),
+            MARITAL_STATUS VARCHAR(50),
+            INCOME_RANGE VARCHAR(100),
+            HOMEOWNER_DESC VARCHAR(100),
+            HSHD_COMPOSITION VARCHAR(100),
+            HH_SIZE VARCHAR(100),
+            CHILDREN VARCHAR(100)
+        )
+        """,
+        """
+        CREATE TABLE dbo.Products (
+            PRODUCT_NUM VARCHAR(20) NOT NULL PRIMARY KEY,
+            DEPARTMENT VARCHAR(100),
+            COMMODITY VARCHAR(100),
+            BRAND_TY VARCHAR(50),
+            NATURAL_ORGANIC_FLAG VARCHAR(10)
+        )
+        """,
+        """
+        CREATE TABLE dbo.Transactions (
+            TRANSACTION_ID INT IDENTITY(1,1) PRIMARY KEY,
+            HSHD_NUM INT NOT NULL,
+            BASKET_NUM BIGINT NOT NULL,
+            PURCHASE_DATE DATE NOT NULL,
+            PRODUCT_NUM VARCHAR(20) NOT NULL,
+            SPEND DECIMAL(10,2),
+            UNITS DECIMAL(10,2),
+            STORE_REGION VARCHAR(100),
+            WEEK_NUM INT,
+            YEAR_NUM INT,
 
-    CREATE TABLE dbo.Households (
-        HSHD_NUM INT NOT NULL PRIMARY KEY,
-        LOYALTY_FLAG VARCHAR(10),
-        AGE_RANGE VARCHAR(100),
-        MARITAL_STATUS VARCHAR(50),
-        INCOME_RANGE VARCHAR(100),
-        HOMEOWNER_DESC VARCHAR(100),
-        HSHD_COMPOSITION VARCHAR(100),
-        HH_SIZE VARCHAR(100),
-        CHILDREN VARCHAR(100)
-    );
+            CONSTRAINT FK_Transactions_Households 
+                FOREIGN KEY (HSHD_NUM)
+                REFERENCES dbo.Households(HSHD_NUM),
 
-    CREATE TABLE dbo.Products (
-        PRODUCT_NUM VARCHAR(20) NOT NULL PRIMARY KEY,
-        DEPARTMENT VARCHAR(100),
-        COMMODITY VARCHAR(100),
-        BRAND_TY VARCHAR(50),
-        NATURAL_ORGANIC_FLAG VARCHAR(10)
-    );
-
-    CREATE TABLE dbo.Transactions (
-        TRANSACTION_ID INT IDENTITY(1,1) PRIMARY KEY,
-        HSHD_NUM INT NOT NULL,
-        BASKET_NUM BIGINT NOT NULL,
-        PURCHASE_DATE DATE NOT NULL,
-        PRODUCT_NUM VARCHAR(20) NOT NULL,
-        SPEND DECIMAL(10,2),
-        UNITS DECIMAL(10,2),
-        STORE_REGION VARCHAR(100),
-        WEEK_NUM INT,
-        YEAR_NUM INT,
-
-        CONSTRAINT FK_Transactions_Households 
-            FOREIGN KEY (HSHD_NUM)
-            REFERENCES dbo.Households(HSHD_NUM),
-
-        CONSTRAINT FK_Transactions_Products 
-            FOREIGN KEY (PRODUCT_NUM)
-            REFERENCES dbo.Products(PRODUCT_NUM)
-    );
-
-    CREATE INDEX IX_Transactions_HSHD_NUM
-    ON dbo.Transactions(HSHD_NUM);
-
-    CREATE INDEX IX_Transactions_PRODUCT_NUM
-    ON dbo.Transactions(PRODUCT_NUM);
-
-    CREATE INDEX IX_Transactions_BASKET_NUM
-    ON dbo.Transactions(BASKET_NUM);
-    """
-
-    statements = [
-        statement.strip()
-        for statement in create_table_sql.split(";")
-        if statement.strip()
+            CONSTRAINT FK_Transactions_Products 
+                FOREIGN KEY (PRODUCT_NUM)
+                REFERENCES dbo.Products(PRODUCT_NUM)
+        )
+        """,
+        """
+        CREATE INDEX IX_Transactions_HSHD_NUM
+        ON dbo.Transactions(HSHD_NUM)
+        """,
+        """
+        CREATE INDEX IX_Transactions_PRODUCT_NUM
+        ON dbo.Transactions(PRODUCT_NUM)
+        """,
+        """
+        CREATE INDEX IX_Transactions_BASKET_NUM
+        ON dbo.Transactions(BASKET_NUM)
+        """
     ]
 
     engine = get_engine()
+    engine.dispose()
 
-    with engine.begin() as conn:
-        for statement in statements:
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        for statement in create_table_statements:
             conn.execute(text(statement))
 
 
 def load_uploaded_data_to_sql(households_df, products_df, transactions_df):
     engine = get_engine()
 
+    households_df = households_df.copy()
+    products_df = products_df.copy()
     transactions_df = transactions_df.copy()
+
     transactions_df["PURCHASE_DATE"] = pd.to_datetime(
         transactions_df["PURCHASE_DATE"],
         errors="coerce"
     ).dt.date
 
+    valid_households = set(households_df["HSHD_NUM"])
+    valid_products = set(products_df["PRODUCT_NUM"])
+
+    transactions_df = transactions_df[
+        transactions_df["HSHD_NUM"].isin(valid_households)
+        & transactions_df["PRODUCT_NUM"].isin(valid_products)
+    ].copy()
+
     recreate_sql_tables()
 
+    engine.dispose()
+
+    st.info("Loading Households table...")
     households_df.to_sql(
         "Households",
         engine,
@@ -499,6 +533,7 @@ def load_uploaded_data_to_sql(households_df, products_df, transactions_df):
         chunksize=1000
     )
 
+    st.info("Loading Products table...")
     products_df.to_sql(
         "Products",
         engine,
@@ -508,16 +543,357 @@ def load_uploaded_data_to_sql(households_df, products_df, transactions_df):
         chunksize=1000
     )
 
+    st.info("Loading Transactions table. This may take several minutes...")
     transactions_df.to_sql(
         "Transactions",
         engine,
         schema="dbo",
         if_exists="append",
         index=False,
-        chunksize=5000
+        chunksize=2000
     )
 
     st.cache_data.clear()
+    get_engine.clear()
+
+
+# ---------------------------------------------------------
+# Phase 5: Machine Learning Functions
+# ---------------------------------------------------------
+@st.cache_data(ttl=600)
+def get_clv_dataset():
+    query = """
+        SELECT
+            h.HSHD_NUM,
+            h.LOYALTY_FLAG,
+            h.AGE_RANGE,
+            h.MARITAL_STATUS,
+            h.INCOME_RANGE,
+            h.HOMEOWNER_DESC,
+            h.HSHD_COMPOSITION,
+            h.HH_SIZE,
+            h.CHILDREN,
+            COUNT(DISTINCT t.BASKET_NUM) AS total_baskets,
+            COUNT(*) AS total_transactions,
+            SUM(t.SPEND) AS total_spend,
+            SUM(t.UNITS) AS total_units,
+            AVG(t.SPEND) AS avg_transaction_spend,
+            MIN(t.PURCHASE_DATE) AS first_purchase_date,
+            MAX(t.PURCHASE_DATE) AS last_purchase_date
+        FROM dbo.Transactions t
+        INNER JOIN dbo.Households h
+            ON t.HSHD_NUM = h.HSHD_NUM
+        GROUP BY
+            h.HSHD_NUM,
+            h.LOYALTY_FLAG,
+            h.AGE_RANGE,
+            h.MARITAL_STATUS,
+            h.INCOME_RANGE,
+            h.HOMEOWNER_DESC,
+            h.HSHD_COMPOSITION,
+            h.HH_SIZE,
+            h.CHILDREN;
+    """
+    return run_query(query)
+
+
+def train_clv_model(clv_df):
+    df = clv_df.copy()
+
+    df["first_purchase_date"] = pd.to_datetime(df["first_purchase_date"])
+    df["last_purchase_date"] = pd.to_datetime(df["last_purchase_date"])
+
+    df["customer_lifetime_days"] = (
+        df["last_purchase_date"] - df["first_purchase_date"]
+    ).dt.days + 1
+
+    df["spend_per_basket"] = df["total_spend"] / df["total_baskets"].replace(0, 1)
+    df["units_per_basket"] = df["total_units"] / df["total_baskets"].replace(0, 1)
+
+    target = "total_spend"
+
+    feature_cols = [
+        "LOYALTY_FLAG",
+        "AGE_RANGE",
+        "MARITAL_STATUS",
+        "INCOME_RANGE",
+        "HOMEOWNER_DESC",
+        "HSHD_COMPOSITION",
+        "HH_SIZE",
+        "CHILDREN",
+        "total_baskets",
+        "total_transactions",
+        "total_units",
+        "avg_transaction_spend",
+        "customer_lifetime_days",
+        "spend_per_basket",
+        "units_per_basket"
+    ]
+
+    model_df = df[feature_cols + [target, "HSHD_NUM"]].dropna(subset=[target])
+
+    X = model_df[feature_cols]
+    y = model_df[target]
+
+    X_encoded = pd.get_dummies(X, drop_first=True)
+
+    if len(model_df) < 10:
+        raise ValueError("Not enough household records to train the CLV model.")
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X_encoded,
+        y,
+        test_size=0.25,
+        random_state=42
+    )
+
+    model = RandomForestRegressor(
+        n_estimators=200,
+        random_state=42,
+        max_depth=8
+    )
+
+    model.fit(X_train, y_train)
+
+    y_pred = model.predict(X_test)
+
+    mae = mean_absolute_error(y_test, y_pred)
+    r2 = r2_score(y_test, y_pred)
+
+    model_df["predicted_clv"] = model.predict(X_encoded)
+
+    top_customers = model_df[
+        ["HSHD_NUM", "total_spend", "predicted_clv"]
+    ].sort_values(
+        "predicted_clv",
+        ascending=False
+    ).head(20)
+
+    feature_importance = pd.DataFrame({
+        "feature": X_encoded.columns,
+        "importance": model.feature_importances_
+    }).sort_values("importance", ascending=False).head(15)
+
+    return mae, r2, top_customers, feature_importance
+
+
+@st.cache_data(ttl=600)
+def get_basket_department_dataset():
+    query = """
+        SELECT DISTINCT
+            t.BASKET_NUM,
+            p.DEPARTMENT
+        FROM dbo.Transactions t
+        INNER JOIN dbo.Products p
+            ON t.PRODUCT_NUM = p.PRODUCT_NUM
+        WHERE p.DEPARTMENT IS NOT NULL;
+    """
+    return run_query(query)
+
+
+def train_basket_model(basket_df, target_department):
+    df = basket_df.copy()
+
+    basket_matrix = pd.crosstab(df["BASKET_NUM"], df["DEPARTMENT"])
+    basket_matrix = (basket_matrix > 0).astype(int)
+
+    if target_department not in basket_matrix.columns:
+        raise ValueError(f"{target_department} is not available in the basket matrix.")
+
+    X = basket_matrix.drop(columns=[target_department])
+    y = basket_matrix[target_department]
+
+    if y.nunique() < 2:
+        raise ValueError("The selected target department does not have enough variation for classification.")
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=0.25,
+        random_state=42,
+        stratify=y
+    )
+
+    model = RandomForestClassifier(
+        n_estimators=200,
+        random_state=42,
+        max_depth=10,
+        class_weight="balanced"
+    )
+
+    model.fit(X_train, y_train)
+
+    y_pred = model.predict(X_test)
+
+    accuracy = accuracy_score(y_test, y_pred)
+
+    report_dict = classification_report(
+        y_test,
+        y_pred,
+        output_dict=True,
+        zero_division=0
+    )
+
+    report_df = pd.DataFrame(report_dict).transpose().reset_index()
+    report_df = report_df.rename(columns={"index": "class"})
+
+    feature_importance = pd.DataFrame({
+        "department": X.columns,
+        "importance": model.feature_importances_
+    }).sort_values("importance", ascending=False).head(15)
+
+    return accuracy, report_df, feature_importance
+
+
+@st.cache_data(ttl=600)
+def get_churn_dataset():
+    query = """
+        WITH DateBounds AS (
+            SELECT
+                DATEADD(day, -90, MAX(PURCHASE_DATE)) AS recent_start_date
+            FROM dbo.Transactions
+        ),
+        EarlyPeriod AS (
+            SELECT
+                t.HSHD_NUM,
+                SUM(t.SPEND) AS early_spend,
+                COUNT(DISTINCT t.BASKET_NUM) AS early_baskets,
+                COUNT(*) AS early_transactions
+            FROM dbo.Transactions t
+            CROSS JOIN DateBounds d
+            WHERE t.PURCHASE_DATE < d.recent_start_date
+            GROUP BY t.HSHD_NUM
+        ),
+        RecentPeriod AS (
+            SELECT
+                t.HSHD_NUM,
+                SUM(t.SPEND) AS recent_spend,
+                COUNT(DISTINCT t.BASKET_NUM) AS recent_baskets,
+                COUNT(*) AS recent_transactions
+            FROM dbo.Transactions t
+            CROSS JOIN DateBounds d
+            WHERE t.PURCHASE_DATE >= d.recent_start_date
+            GROUP BY t.HSHD_NUM
+        )
+        SELECT
+            h.HSHD_NUM,
+            h.LOYALTY_FLAG,
+            h.AGE_RANGE,
+            h.MARITAL_STATUS,
+            h.INCOME_RANGE,
+            h.HOMEOWNER_DESC,
+            h.HSHD_COMPOSITION,
+            h.HH_SIZE,
+            h.CHILDREN,
+            COALESCE(e.early_spend, 0) AS early_spend,
+            COALESCE(e.early_baskets, 0) AS early_baskets,
+            COALESCE(e.early_transactions, 0) AS early_transactions,
+            COALESCE(r.recent_spend, 0) AS recent_spend,
+            COALESCE(r.recent_baskets, 0) AS recent_baskets,
+            COALESCE(r.recent_transactions, 0) AS recent_transactions
+        FROM dbo.Households h
+        LEFT JOIN EarlyPeriod e
+            ON h.HSHD_NUM = e.HSHD_NUM
+        LEFT JOIN RecentPeriod r
+            ON h.HSHD_NUM = r.HSHD_NUM;
+    """
+    return run_query(query)
+
+
+def train_churn_model(churn_df):
+    df = churn_df.copy()
+
+    df["spend_decline_pct"] = (
+        (df["early_spend"] - df["recent_spend"])
+        / df["early_spend"].replace(0, 1)
+    )
+
+    df["basket_decline_pct"] = (
+        (df["early_baskets"] - df["recent_baskets"])
+        / df["early_baskets"].replace(0, 1)
+    )
+
+    df["churn_risk"] = (
+        (df["spend_decline_pct"] >= 0.50)
+        | ((df["early_spend"] > 0) & (df["recent_spend"] == 0))
+    ).astype(int)
+
+    feature_cols = [
+        "LOYALTY_FLAG",
+        "AGE_RANGE",
+        "MARITAL_STATUS",
+        "INCOME_RANGE",
+        "HOMEOWNER_DESC",
+        "HSHD_COMPOSITION",
+        "HH_SIZE",
+        "CHILDREN",
+        "early_spend",
+        "early_baskets",
+        "early_transactions",
+        "recent_spend",
+        "recent_baskets",
+        "recent_transactions",
+        "spend_decline_pct",
+        "basket_decline_pct"
+    ]
+
+    model_df = df[feature_cols + ["churn_risk", "HSHD_NUM"]].copy()
+
+    X = model_df[feature_cols]
+    y = model_df["churn_risk"]
+
+    X_encoded = pd.get_dummies(X, drop_first=True)
+
+    if y.nunique() < 2:
+        raise ValueError("Churn target does not have both classes. Adjust churn threshold.")
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X_encoded,
+        y,
+        test_size=0.25,
+        random_state=42,
+        stratify=y
+    )
+
+    model = RandomForestClassifier(
+        n_estimators=200,
+        random_state=42,
+        max_depth=8,
+        class_weight="balanced"
+    )
+
+    model.fit(X_train, y_train)
+
+    y_pred = model.predict(X_test)
+
+    accuracy = accuracy_score(y_test, y_pred)
+
+    report_dict = classification_report(
+        y_test,
+        y_pred,
+        output_dict=True,
+        zero_division=0
+    )
+
+    report_df = pd.DataFrame(report_dict).transpose().reset_index()
+    report_df = report_df.rename(columns={"index": "class"})
+
+    model_df["predicted_churn_risk"] = model.predict(X_encoded)
+
+    risk_customers = model_df[model_df["predicted_churn_risk"] == 1].copy()
+    risk_customers = risk_customers.sort_values(
+        ["spend_decline_pct", "early_spend"],
+        ascending=False
+    ).head(20)
+
+    feature_importance = pd.DataFrame({
+        "feature": X_encoded.columns,
+        "importance": model.feature_importances_
+    }).sort_values("importance", ascending=False).head(15)
+
+    churn_rate = model_df["churn_risk"].mean()
+
+    return accuracy, report_df, risk_customers, feature_importance, churn_rate
 
 
 # ---------------------------------------------------------
@@ -602,7 +978,7 @@ page = st.sidebar.radio(
         "Database Health Check",
         "Retail Dashboard",
         "Data Loading Web App",
-        "ML Placeholder"
+        "Machine Learning Analysis"
     ]
 )
 
@@ -615,7 +991,7 @@ if page == "Home":
 
     st.write(
         "You are now logged in. Use the sidebar to access the data pull, household search, "
-        "database health check, retail dashboard, data loading page, and ML analysis."
+        "database health check, retail dashboard, data loading page, and machine learning analysis."
     )
 
     st.subheader("Available App Features")
@@ -993,7 +1369,7 @@ elif page == "Data Loading Web App":
     if households_file and products_file and transactions_file:
         st.success("All three files uploaded. Ready to validate and load.")
 
-        if st.button("Validate Files"):
+        if st.button("Validate Files", type="primary"):
             try:
                 households_file.seek(0)
                 products_file.seek(0)
@@ -1035,7 +1411,7 @@ elif page == "Data Loading Web App":
         )
 
         if confirm_reload:
-            if st.button("Load Uploaded Data to Azure SQL"):
+            if st.button("Load Uploaded Data to Azure SQL", type="primary"):
                 try:
                     households_file.seek(0)
                     products_file.seek(0)
@@ -1046,7 +1422,7 @@ elif page == "Data Loading Web App":
                         products_clean = clean_products_uploaded(products_file)
                         transactions_clean = clean_transactions_uploaded(transactions_file)
 
-                    with st.spinner("Loading data into Azure SQL. This may take a few minutes..."):
+                    with st.spinner("Loading data into Azure SQL. This may take several minutes..."):
                         load_uploaded_data_to_sql(
                             households_clean,
                             products_clean,
@@ -1082,13 +1458,221 @@ elif page == "Data Loading Web App":
 
 
 # ---------------------------------------------------------
-# ML Placeholder Page
+# Machine Learning Analysis Page
 # ---------------------------------------------------------
-elif page == "ML Placeholder":
+elif page == "Machine Learning Analysis":
     st.title("Machine Learning Analysis")
 
-    st.info("This page will be completed in Phase 5.")
-
     st.write(
-        "Planned ML sections: CLV prediction, basket analysis, and churn-risk analysis."
+        "This page applies machine learning and analytical modeling to answer three retail questions: "
+        "Customer Lifetime Value prediction, Basket Analysis, and Churn Risk Analysis."
     )
+
+    ml_section = st.selectbox(
+        "Choose ML Analysis",
+        [
+            "ML Model Write-Up",
+            "Customer Lifetime Value Prediction",
+            "Basket Analysis",
+            "Churn Prediction"
+        ]
+    )
+
+    if ml_section == "ML Model Write-Up":
+        st.subheader("Brief Write-Up on ML Models")
+
+        st.write(
+            """
+            **Linear Regression** predicts a continuous outcome by estimating the relationship between independent variables 
+            and a target variable. In retail, it can be used to predict Customer Lifetime Value based on factors such as 
+            purchase frequency, total units, average spend, and loyalty behavior.
+
+            **Random Forest** is an ensemble model that combines many decision trees to improve prediction accuracy and reduce 
+            overfitting. It is useful for retail data because customer behavior is often nonlinear and influenced by many 
+            factors such as demographics, loyalty, basket activity, product mix, and spending patterns.
+
+            **Gradient Boosting** builds decision trees sequentially, where each new tree corrects errors from the previous one. 
+            It is often strong for predictive analytics because it captures complex customer behavior patterns.
+
+            For this project, Random Forest was selected because it handles mixed customer and transaction features well, captures 
+            nonlinear relationships, and provides feature importance that can be explained in business terms.
+            """
+        )
+
+    elif ml_section == "Customer Lifetime Value Prediction":
+        st.subheader("Customer Lifetime Value Prediction")
+
+        st.write(
+            "**Retail Question:** How can we predict long-term revenue potential to prioritize high-value customers?"
+        )
+
+        try:
+            with st.spinner("Loading CLV dataset and training Random Forest model..."):
+                clv_df = get_clv_dataset()
+                mae, r2, top_customers, feature_importance = train_clv_model(clv_df)
+
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Households Used", f"{len(clv_df):,}")
+            k2.metric("Model MAE", f"${mae:,.2f}")
+            k3.metric("R² Score", f"{r2:.3f}")
+
+            st.subheader("Top Predicted High-Value Customers")
+            st.dataframe(top_customers, use_container_width=True)
+
+            fig_clv = px.bar(
+                top_customers,
+                x="HSHD_NUM",
+                y="predicted_clv",
+                title="Top Predicted CLV Households",
+                labels={
+                    "HSHD_NUM": "Household Number",
+                    "predicted_clv": "Predicted CLV"
+                }
+            )
+            st.plotly_chart(fig_clv, use_container_width=True)
+
+            st.subheader("CLV Feature Importance")
+            st.dataframe(feature_importance, use_container_width=True)
+
+            fig_imp = px.bar(
+                feature_importance,
+                x="importance",
+                y="feature",
+                orientation="h",
+                title="Top Features Driving CLV Prediction",
+                labels={
+                    "importance": "Importance",
+                    "feature": "Feature"
+                }
+            )
+            fig_imp.update_layout(yaxis={"categoryorder": "total ascending"})
+            st.plotly_chart(fig_imp, use_container_width=True)
+
+            st.info(
+                "Business interpretation: High predicted CLV households can be prioritized for loyalty rewards, "
+                "personalized promotions, and retention campaigns. Feature importance explains which behavioral "
+                "or demographic factors are most associated with long-term customer value."
+            )
+
+        except Exception as e:
+            st.error("CLV model failed.")
+            st.exception(e)
+
+    elif ml_section == "Basket Analysis":
+        st.subheader("Basket Analysis")
+
+        st.write(
+            "**Retail Question:** What are the commonly purchased product combinations, "
+            "and how can they drive cross-selling opportunities?"
+        )
+
+        try:
+            basket_df = get_basket_department_dataset()
+            departments = sorted(basket_df["DEPARTMENT"].dropna().unique().tolist())
+
+            target_department = st.selectbox(
+                "Select target department to predict",
+                departments,
+                index=departments.index("FOOD") if "FOOD" in departments else 0
+            )
+
+            if st.button("Run Basket Analysis Model", type="primary"):
+                with st.spinner("Training basket analysis Random Forest model..."):
+                    accuracy, report_df, feature_importance = train_basket_model(
+                        basket_df,
+                        target_department
+                    )
+
+                st.metric("Model Accuracy", f"{accuracy:.2%}")
+
+                st.subheader("Classification Report")
+                st.dataframe(report_df, use_container_width=True)
+
+                st.subheader("Departments Most Associated with Target Purchase")
+                st.dataframe(feature_importance, use_container_width=True)
+
+                fig_basket = px.bar(
+                    feature_importance,
+                    x="importance",
+                    y="department",
+                    orientation="h",
+                    title=f"Departments Predictive of {target_department} Purchase",
+                    labels={
+                        "importance": "Importance",
+                        "department": "Department"
+                    }
+                )
+                fig_basket.update_layout(yaxis={"categoryorder": "total ascending"})
+                st.plotly_chart(fig_basket, use_container_width=True)
+
+                st.info(
+                    f"Business interpretation: Departments with high feature importance are commonly associated with "
+                    f"{target_department} purchases. These relationships can support cross-selling strategies, "
+                    "bundle recommendations, and personalized coupon offers."
+                )
+
+        except Exception as e:
+            st.error("Basket analysis failed.")
+            st.exception(e)
+
+    elif ml_section == "Churn Prediction":
+        st.subheader("Churn Prediction")
+
+        st.write(
+            "**Retail Question:** Which customers are at risk of disengaging, and how can retention strategies address this?"
+        )
+
+        try:
+            with st.spinner("Loading churn dataset and training Random Forest model..."):
+                churn_df = get_churn_dataset()
+                accuracy, report_df, risk_customers, feature_importance, churn_rate = train_churn_model(churn_df)
+
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Households Analyzed", f"{len(churn_df):,}")
+            k2.metric("Estimated Churn Risk Rate", f"{churn_rate:.2%}")
+            k3.metric("Model Accuracy", f"{accuracy:.2%}")
+
+            st.subheader("Classification Report")
+            st.dataframe(report_df, use_container_width=True)
+
+            st.subheader("Top Predicted Churn-Risk Customers")
+            st.dataframe(risk_customers, use_container_width=True)
+
+            fig_churn = px.bar(
+                risk_customers,
+                x="HSHD_NUM",
+                y="spend_decline_pct",
+                title="Top Churn-Risk Households by Spend Decline",
+                labels={
+                    "HSHD_NUM": "Household Number",
+                    "spend_decline_pct": "Spend Decline Percentage"
+                }
+            )
+            st.plotly_chart(fig_churn, use_container_width=True)
+
+            st.subheader("Churn Model Feature Importance")
+            st.dataframe(feature_importance, use_container_width=True)
+
+            fig_churn_imp = px.bar(
+                feature_importance,
+                x="importance",
+                y="feature",
+                orientation="h",
+                title="Top Features Driving Churn Risk Prediction",
+                labels={
+                    "importance": "Importance",
+                    "feature": "Feature"
+                }
+            )
+            fig_churn_imp.update_layout(yaxis={"categoryorder": "total ascending"})
+            st.plotly_chart(fig_churn_imp, use_container_width=True)
+
+            st.info(
+                "Business interpretation: Customers with high churn risk can be targeted with re-engagement offers, "
+                "personalized coupons, loyalty incentives, and category-specific promotions. Spend decline and basket "
+                "decline are useful signals for detecting disengagement."
+            )
+
+        except Exception as e:
+            st.error("Churn prediction failed.")
+            st.exception(e)

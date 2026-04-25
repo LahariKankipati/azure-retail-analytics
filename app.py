@@ -3,7 +3,9 @@ import platform
 
 # Mac + Homebrew ODBC paths — only apply on macOS, not inside Docker/Linux
 if platform.system() == "Darwin":
-    os.environ.setdefault("ODBCSYSINI", "/opt/homebrew/etc")
+    import subprocess
+    _brew_prefix = subprocess.check_output(["brew", "--prefix"], text=True).strip()
+    os.environ.setdefault("ODBCSYSINI", f"{_brew_prefix}/etc")
     os.environ.setdefault("ODBCINSTINI", "odbcinst.ini")
 
 from urllib.parse import quote_plus
@@ -74,15 +76,16 @@ def get_engine():
         f"PWD={password};"
         "Encrypt=yes;"
         "TrustServerCertificate=no;"
-        "Connection Timeout=120;"
-        "LoginTimeout=120;"
+        "Connection Timeout=30;"
+        "LoginTimeout=30;"
+        "CommandTimeout=0;"
     )
 
     return create_engine(
         f"mssql+pyodbc:///?odbc_connect={params}",
         fast_executemany=True,
         pool_pre_ping=True,
-        pool_recycle=180,
+        pool_recycle=3600,
         pool_size=1,
         max_overflow=0
     )
@@ -271,6 +274,130 @@ def get_month_name_sales():
     return run_query(query)
 
 
+# @st.cache_data(ttl=600)
+# def get_demographic_engagement():
+#     query = """
+#         SELECT
+#             h.HH_SIZE,
+#             h.CHILDREN,
+#             h.INCOME_RANGE,
+#             h.AGE_RANGE,
+#             t.STORE_REGION,
+#             SUM(t.SPEND) AS total_spend,
+#             COUNT(DISTINCT t.BASKET_NUM) AS basket_count,
+#             COUNT(DISTINCT h.HSHD_NUM) AS household_count
+#         FROM dbo.Transactions t
+#         INNER JOIN dbo.Households h
+#             ON t.HSHD_NUM = h.HSHD_NUM
+#         WHERE
+#             h.HH_SIZE IS NOT NULL
+#             AND h.CHILDREN IS NOT NULL
+#             AND h.INCOME_RANGE IS NOT NULL
+#             AND h.AGE_RANGE IS NOT NULL
+#             AND t.STORE_REGION IS NOT NULL
+#         GROUP BY
+#             h.HH_SIZE,
+#             h.CHILDREN,
+#             h.INCOME_RANGE,
+#             h.AGE_RANGE,
+#             t.STORE_REGION;
+#     """
+#     return run_query(query)
+
+@st.cache_data(ttl=600)
+def get_demographic_engagement():
+    query = """
+        SELECT
+            h.HH_SIZE,
+            h.CHILDREN,
+            h.INCOME_RANGE,
+            h.AGE_RANGE,
+            t.STORE_REGION,
+            COUNT(DISTINCT t.BASKET_NUM) AS basket_count,
+            SUM(t.SPEND) AS total_spend,
+            AVG(t.SPEND) AS avg_transaction_spend,
+            COUNT(DISTINCT h.HSHD_NUM) AS household_count
+        FROM dbo.Households h
+        INNER JOIN dbo.Transactions t ON h.HSHD_NUM = t.HSHD_NUM
+        GROUP BY h.HH_SIZE, h.CHILDREN, h.INCOME_RANGE, h.AGE_RANGE, t.STORE_REGION
+        ORDER BY total_spend DESC;
+    """
+    return run_query(query)
+
+
+@st.cache_data(ttl=600)
+def get_category_trend():
+    query = """
+        SELECT
+            CONCAT(
+                YEAR(t.PURCHASE_DATE), '-',
+                RIGHT('0' + CAST(MONTH(t.PURCHASE_DATE) AS VARCHAR(2)), 2)
+            ) AS year_month,
+            YEAR(t.PURCHASE_DATE) AS year_num,
+            MONTH(t.PURCHASE_DATE) AS month_num,
+            p.DEPARTMENT,
+            SUM(t.SPEND) AS total_spend
+        FROM dbo.Transactions t
+        INNER JOIN dbo.Products p ON t.PRODUCT_NUM = p.PRODUCT_NUM
+        WHERE p.DEPARTMENT IN (
+            SELECT TOP 6 p2.DEPARTMENT
+            FROM dbo.Transactions t2
+            INNER JOIN dbo.Products p2 ON t2.PRODUCT_NUM = p2.PRODUCT_NUM
+            WHERE p2.DEPARTMENT IS NOT NULL
+            GROUP BY p2.DEPARTMENT
+            ORDER BY SUM(t2.SPEND) DESC
+        )
+        GROUP BY
+            YEAR(t.PURCHASE_DATE),
+            MONTH(t.PURCHASE_DATE),
+            p.DEPARTMENT
+        ORDER BY year_num, month_num;
+    """
+    return run_query(query)
+
+
+@st.cache_data(ttl=600)
+def get_organic_preference():
+    query = """
+        SELECT
+            p.NATURAL_ORGANIC_FLAG,
+            SUM(t.SPEND) AS total_spend,
+            SUM(t.UNITS) AS total_units,
+            COUNT(DISTINCT t.BASKET_NUM) AS basket_count
+        FROM dbo.Transactions t
+        INNER JOIN dbo.Products p ON t.PRODUCT_NUM = p.PRODUCT_NUM
+        WHERE p.NATURAL_ORGANIC_FLAG IS NOT NULL
+        GROUP BY p.NATURAL_ORGANIC_FLAG
+        ORDER BY total_spend DESC;
+    """
+    return run_query(query)
+
+
+@st.cache_data(ttl=600)
+def get_basket_cooccurrence():
+    query = """
+        SELECT TOP 15
+            a.DEPARTMENT AS dept_a,
+            b.DEPARTMENT AS dept_b,
+            COUNT(*) AS co_occurrence_count
+        FROM (
+            SELECT DISTINCT t.BASKET_NUM, p.DEPARTMENT
+            FROM dbo.Transactions t
+            INNER JOIN dbo.Products p ON t.PRODUCT_NUM = p.PRODUCT_NUM
+            WHERE p.DEPARTMENT IS NOT NULL
+        ) a
+        INNER JOIN (
+            SELECT DISTINCT t.BASKET_NUM, p.DEPARTMENT
+            FROM dbo.Transactions t
+            INNER JOIN dbo.Products p ON t.PRODUCT_NUM = p.PRODUCT_NUM
+            WHERE p.DEPARTMENT IS NOT NULL
+        ) b ON a.BASKET_NUM = b.BASKET_NUM AND a.DEPARTMENT < b.DEPARTMENT
+        GROUP BY a.DEPARTMENT, b.DEPARTMENT
+        ORDER BY co_occurrence_count DESC;
+    """
+    return run_query(query)
+
+
 # ---------------------------------------------------------
 # Upload / Cleaning Functions
 # ---------------------------------------------------------
@@ -419,87 +546,38 @@ def clean_transactions_uploaded(file) -> pd.DataFrame:
 # ---------------------------------------------------------
 # Safer SQL Table Recreation
 # ---------------------------------------------------------
-def recreate_sql_tables():
-    create_table_statements = [
-        """
-        IF OBJECT_ID('dbo.Transactions', 'U') IS NOT NULL
-            DROP TABLE dbo.Transactions
-        """,
-        """
-        IF OBJECT_ID('dbo.Products', 'U') IS NOT NULL
-            DROP TABLE dbo.Products
-        """,
-        """
-        IF OBJECT_ID('dbo.Households', 'U') IS NOT NULL
-            DROP TABLE dbo.Households
-        """,
-        """
-        CREATE TABLE dbo.Households (
-            HSHD_NUM INT NOT NULL PRIMARY KEY,
-            LOYALTY_FLAG VARCHAR(10),
-            AGE_RANGE VARCHAR(100),
-            MARITAL_STATUS VARCHAR(50),
-            INCOME_RANGE VARCHAR(100),
-            HOMEOWNER_DESC VARCHAR(100),
-            HSHD_COMPOSITION VARCHAR(100),
-            HH_SIZE VARCHAR(100),
-            CHILDREN VARCHAR(100)
-        )
-        """,
-        """
-        CREATE TABLE dbo.Products (
-            PRODUCT_NUM VARCHAR(20) NOT NULL PRIMARY KEY,
-            DEPARTMENT VARCHAR(100),
-            COMMODITY VARCHAR(100),
-            BRAND_TY VARCHAR(50),
-            NATURAL_ORGANIC_FLAG VARCHAR(10)
-        )
-        """,
-        """
-        CREATE TABLE dbo.Transactions (
-            TRANSACTION_ID INT IDENTITY(1,1) PRIMARY KEY,
-            HSHD_NUM INT NOT NULL,
-            BASKET_NUM BIGINT NOT NULL,
-            PURCHASE_DATE DATE NOT NULL,
-            PRODUCT_NUM VARCHAR(20) NOT NULL,
-            SPEND DECIMAL(10,2),
-            UNITS DECIMAL(10,2),
-            STORE_REGION VARCHAR(100),
-            WEEK_NUM INT,
-            YEAR_NUM INT,
-
-            CONSTRAINT FK_Transactions_Households 
-                FOREIGN KEY (HSHD_NUM)
-                REFERENCES dbo.Households(HSHD_NUM),
-
-            CONSTRAINT FK_Transactions_Products 
-                FOREIGN KEY (PRODUCT_NUM)
-                REFERENCES dbo.Products(PRODUCT_NUM)
-        )
-        """,
-        """
-        CREATE INDEX IX_Transactions_HSHD_NUM
-        ON dbo.Transactions(HSHD_NUM)
-        """,
-        """
-        CREATE INDEX IX_Transactions_PRODUCT_NUM
-        ON dbo.Transactions(PRODUCT_NUM)
-        """,
-        """
-        CREATE INDEX IX_Transactions_BASKET_NUM
-        ON dbo.Transactions(BASKET_NUM)
-        """
+def clear_table_data(conn):
+    # Drop FK constraints so all three tables can be TRUNCATED (instant, no row logging).
+    # Constraints are recreated after the full load in restore_constraints().
+    stmts = [
+        "ALTER TABLE dbo.Transactions DROP CONSTRAINT IF EXISTS FK_Transactions_Households",
+        "ALTER TABLE dbo.Transactions DROP CONSTRAINT IF EXISTS FK_Transactions_Products",
+        "TRUNCATE TABLE dbo.Transactions",
+        "TRUNCATE TABLE dbo.Products",
+        "TRUNCATE TABLE dbo.Households",
     ]
-
-    engine = get_engine()
-    engine.dispose()
-
-    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-        for statement in create_table_statements:
-            conn.execute(text(statement))
+    for s in stmts:
+        conn.execute(text(s))
 
 
-def load_uploaded_data_to_sql(households_df, products_df, transactions_df):
+def restore_constraints(conn):
+    # Recreate FK constraints after all data is loaded. Running after load means
+    # no per-row FK lookup during bulk insert, and a single fast validation pass.
+    stmts = [
+        """ALTER TABLE dbo.Transactions ADD CONSTRAINT FK_Transactions_Households
+           FOREIGN KEY (HSHD_NUM) REFERENCES dbo.Households(HSHD_NUM)""",
+        """ALTER TABLE dbo.Transactions ADD CONSTRAINT FK_Transactions_Products
+           FOREIGN KEY (PRODUCT_NUM) REFERENCES dbo.Products(PRODUCT_NUM)""",
+    ]
+    for s in stmts:
+        conn.execute(text(s))
+
+
+def load_uploaded_data_to_sql(households_df, products_df, transactions_df, status_fn=None):
+    def _status(msg):
+        if status_fn:
+            status_fn(msg)
+
     engine = get_engine()
 
     households_df = households_df.copy()
@@ -519,39 +597,31 @@ def load_uploaded_data_to_sql(households_df, products_df, transactions_df):
         & transactions_df["PRODUCT_NUM"].isin(valid_products)
     ].copy()
 
-    recreate_sql_tables()
+    with engine.begin() as conn:
+        _status("Dropping FK constraints and truncating tables...")
+        clear_table_data(conn)
 
-    engine.dispose()
-
-    st.info("Loading Households table...")
+    _status("Loading Households table...")
     households_df.to_sql(
-        "Households",
-        engine,
-        schema="dbo",
-        if_exists="append",
-        index=False,
-        chunksize=1000
+        "Households", engine, schema="dbo",
+        if_exists="append", index=False, chunksize=2000
     )
 
-    st.info("Loading Products table...")
+    _status("Loading Products table...")
     products_df.to_sql(
-        "Products",
-        engine,
-        schema="dbo",
-        if_exists="append",
-        index=False,
-        chunksize=1000
+        "Products", engine, schema="dbo",
+        if_exists="append", index=False, chunksize=2000
     )
 
-    st.info("Loading Transactions table. This may take several minutes...")
+    _status("Loading Transactions table — this may take several minutes...")
     transactions_df.to_sql(
-        "Transactions",
-        engine,
-        schema="dbo",
-        if_exists="append",
-        index=False,
-        chunksize=2000
+        "Transactions", engine, schema="dbo",
+        if_exists="append", index=False, chunksize=5000
     )
+
+    with engine.begin() as conn:
+        _status("Restoring FK constraints...")
+        restore_constraints(conn)
 
     st.cache_data.clear()
     get_engine.clear()
@@ -1166,6 +1236,9 @@ elif page == "Retail Dashboard":
         brand_preference = get_brand_preference()
         region_sales = get_region_sales()
         month_name_sales = get_month_name_sales()
+        category_trend = get_category_trend()
+        organic_preference = get_organic_preference()
+        basket_cooccurrence = get_basket_cooccurrence()
 
         st.subheader("Executive KPI Summary")
 
@@ -1188,7 +1261,114 @@ elif page == "Retail Dashboard":
 
         st.markdown("---")
 
-        st.subheader("1. Customer Engagement Over Time")
+        # ===================================================================
+        # NEW SECTION 1: Demographics and Engagement
+        # ===================================================================
+        st.subheader("1. Demographics and Customer Engagement")
+        st.write("**Retail Question:** How do factors like household size, presence of children, location, and income affect customer engagement?")
+
+        demo_df = get_demographic_engagement()
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+            # Spend by Household Size
+            hh_size_agg = demo_df.groupby('HH_SIZE', as_index=False).agg({
+                'total_spend': 'sum',
+                'basket_count': 'sum',
+                'household_count': 'sum'
+            }).sort_values('total_spend', ascending=False)
+
+            fig_hh_size = px.bar(
+                hh_size_agg,
+                x='HH_SIZE',
+                y='total_spend',
+                title='Total Spend by Household Size',
+                labels={'HH_SIZE': 'Household Size', 'total_spend': 'Total Spend'}
+            )
+            st.plotly_chart(fig_hh_size, use_container_width=True)
+
+        with col2:
+            # Spend by Presence of Children
+            children_agg = demo_df.groupby('CHILDREN', as_index=False).agg({
+                'total_spend': 'sum',
+                'basket_count': 'sum',
+                'household_count': 'sum'
+            }).sort_values('total_spend', ascending=False)
+
+            fig_children = px.bar(
+                children_agg,
+                x='CHILDREN',
+                y='total_spend',
+                title='Total Spend by Presence of Children',
+                labels={'CHILDREN': 'Children', 'total_spend': 'Total Spend'}
+            )
+            st.plotly_chart(fig_children, use_container_width=True)
+
+        col3, col4 = st.columns(2)
+
+        with col3:
+            # Spend by Income Range
+            income_agg = demo_df.groupby('INCOME_RANGE', as_index=False).agg({
+                'total_spend': 'sum',
+                'basket_count': 'sum'
+            }).sort_values('total_spend', ascending=False)
+
+            fig_income = px.bar(
+                income_agg,
+                x='total_spend',
+                y='INCOME_RANGE',
+                orientation='h',
+                title='Total Spend by Income Range',
+                labels={'INCOME_RANGE': 'Income Range', 'total_spend': 'Total Spend'}
+            )
+            fig_income.update_layout(yaxis={'categoryorder': 'total ascending'})
+            st.plotly_chart(fig_income, use_container_width=True)
+
+        with col4:
+            # Spend by Age Range
+            age_agg = demo_df.groupby('AGE_RANGE', as_index=False).agg({
+                'total_spend': 'sum',
+                'basket_count': 'sum'
+            }).sort_values('total_spend', ascending=False)
+
+            fig_age = px.bar(
+                age_agg,
+                x='total_spend',
+                y='AGE_RANGE',
+                orientation='h',
+                title='Total Spend by Age Range',
+                labels={'AGE_RANGE': 'Age Range', 'total_spend': 'Total Spend'}
+            )
+            fig_age.update_layout(yaxis={'categoryorder': 'total ascending'})
+            st.plotly_chart(fig_age, use_container_width=True)
+
+        # Regional engagement (location)
+        region_demo = demo_df.groupby('STORE_REGION', as_index=False).agg({
+            'total_spend': 'sum',
+            'basket_count': 'sum',
+            'household_count': 'sum'
+        }).sort_values('total_spend', ascending=False)
+
+        fig_region_demo = px.bar(
+            region_demo,
+            x='STORE_REGION',
+            y='total_spend',
+            title='Total Spend by Store Region (Location)',
+            labels={'STORE_REGION': 'Store Region', 'total_spend': 'Total Spend'}
+        )
+        st.plotly_chart(fig_region_demo, use_container_width=True)
+
+        st.info(
+            "**Business Interpretation:** Demographics show significant variation in spending patterns. "
+            "Larger households, families with children, higher-income segments, and specific age ranges "
+            "demonstrate higher engagement. Regional differences indicate location-based preferences. "
+            "These insights can guide targeted marketing, store assortment, and promotional strategies."
+        )
+
+        st.markdown("---")
+
+        st.subheader("2. Customer Engagement Over Time")
 
         fig_monthly = px.line(
             monthly_sales,
@@ -1210,14 +1390,27 @@ elif page == "Retail Dashboard":
         )
         st.plotly_chart(fig_baskets, use_container_width=True)
 
+        st.write("**Retail Question:** Which product categories are changing in popularity over time?")
+        fig_cat_trend = px.line(
+            category_trend,
+            x="year_month",
+            y="total_spend",
+            color="DEPARTMENT",
+            markers=True,
+            title="Monthly Spend Trend by Top 6 Departments",
+            labels={"year_month": "Month", "total_spend": "Total Spend", "DEPARTMENT": "Department"}
+        )
+        st.plotly_chart(fig_cat_trend, use_container_width=True, key="cat_trend_chart")
+
         st.info(
             "Business interpretation: Monthly spend and basket count help identify whether customer engagement "
-            "is increasing, decreasing, or fluctuating over time."
+            "is increasing or decreasing. The category trend chart reveals which departments are gaining or "
+            "losing popularity over time, informing inventory and promotional decisions."
         )
 
         st.markdown("---")
 
-        st.subheader("2. Product Category Performance")
+        st.subheader("3. Product Category Performance")
 
         col1, col2 = st.columns(2)
 
@@ -1252,26 +1445,77 @@ elif page == "Retail Dashboard":
 
         st.markdown("---")
 
-        st.subheader("3. Brand Preference: Private vs National")
+        st.subheader("4. Basket Analysis: Cross-Selling Opportunities")
+        st.write("**Retail Question:** What product combinations drive cross-selling?")
 
-        fig_brand = px.pie(
-            brand_preference,
-            names="BRAND_TY",
-            values="total_spend",
-            title="Spend Share by Brand Type"
+        basket_cooccurrence["pair"] = basket_cooccurrence["dept_a"] + " + " + basket_cooccurrence["dept_b"]
+
+        fig_basket_co = px.bar(
+            basket_cooccurrence,
+            x="co_occurrence_count",
+            y="pair",
+            orientation="h",
+            title="Top 15 Department Pairs Co-Purchased in Same Basket",
+            labels={"co_occurrence_count": "Co-occurrence Count", "pair": "Department Pair"}
         )
-        st.plotly_chart(fig_brand, use_container_width=True)
+        fig_basket_co.update_layout(yaxis={"categoryorder": "total ascending"})
+        st.plotly_chart(fig_basket_co, use_container_width=True, key="basket_co_chart")
 
-        st.dataframe(brand_preference, use_container_width=True)
+        st.dataframe(
+            basket_cooccurrence[["dept_a", "dept_b", "co_occurrence_count"]].rename(columns={
+                "dept_a": "Department A",
+                "dept_b": "Department B",
+                "co_occurrence_count": "Co-occurrence Count"
+            }),
+            use_container_width=True
+        )
 
         st.info(
-            "Business interpretation: Brand preference helps retailers understand whether shoppers lean more toward "
-            "private label or national brand products."
+            "Business interpretation: Frequently co-purchased department pairs reveal natural cross-selling "
+            "opportunities. Retailers can use these patterns to design bundle promotions, optimize store layouts "
+            "to place complementary departments near each other, and personalise coupon offers."
         )
 
         st.markdown("---")
 
-        st.subheader("4. Regional Spending Patterns")
+        st.subheader("5. Brand Preference: Private vs National & Organic")
+        st.write("**Retail Question:** What are customer preferences for private vs. national brands and organic items?")
+
+        col_brand1, col_brand2 = st.columns(2)
+
+        with col_brand1:
+            fig_brand = px.pie(
+                brand_preference,
+                names="BRAND_TY",
+                values="total_spend",
+                title="Spend Share by Brand Type (Private vs National)"
+            )
+            st.plotly_chart(fig_brand, use_container_width=True, key="brand_pie_chart")
+
+        with col_brand2:
+            fig_organic = px.pie(
+                organic_preference,
+                names="NATURAL_ORGANIC_FLAG",
+                values="total_spend",
+                title="Spend Share by Organic / Natural Flag"
+            )
+            st.plotly_chart(fig_organic, use_container_width=True, key="organic_pie_chart")
+
+        col_brand3, col_brand4 = st.columns(2)
+        with col_brand3:
+            st.dataframe(brand_preference, use_container_width=True)
+        with col_brand4:
+            st.dataframe(organic_preference, use_container_width=True)
+
+        st.info(
+            "Business interpretation: Brand preference shows whether shoppers lean toward private label or national "
+            "brands. The organic/natural breakdown reveals demand for health-conscious products — useful for "
+            "assortment planning, shelf space allocation, and targeted promotions."
+        )
+
+        st.markdown("---")
+
+        st.subheader("6. Regional Spending Patterns")
 
         fig_region = px.bar(
             region_sales,
@@ -1290,7 +1534,7 @@ elif page == "Retail Dashboard":
 
         st.markdown("---")
 
-        st.subheader("5. Seasonal Spending Trends")
+        st.subheader("7. Seasonal Spending Trends")
 
         fig_seasonal = px.bar(
             month_name_sales,
@@ -1313,12 +1557,22 @@ elif page == "Retail Dashboard":
 
         st.write(
             """
-            Based on this dashboard, the retailer can monitor customer engagement through monthly spend and basket activity,
-            identify the highest-performing departments and commodities, compare private versus national brand preferences,
-            understand regional demand differences, and prepare for seasonal changes in customer spending.
+            This dashboard addresses all five core retail questions:
 
-            These insights support the project goal of making the customer’s life easier by improving product availability,
-            personalizing promotions, and helping the retailer make more informed merchandising and engagement decisions.
+            1. **Demographics & Engagement** — Household size, children, income, age, and location all drive
+               measurable differences in spend and basket frequency.
+            2. **Engagement Over Time** — Monthly trends expose whether customer spend is growing or declining,
+               and the category trend view reveals which departments are rising or falling in popularity.
+            3. **Product Category Performance** — Top departments and commodities identify where customers
+               concentrate their spend, guiding inventory and shelf-space decisions.
+            4. **Basket Analysis** — Co-purchased department pairs surface actionable cross-selling and
+               bundle-promotion opportunities.
+            5. **Brand Preference** — Private vs. national brand split alongside organic/natural preference
+               informs assortment strategy and health-trend positioning.
+            6. **Regional Patterns** — Store-region differences highlight location-based demand, supporting
+               localised assortment and marketing.
+            7. **Seasonal Trends** — Monthly spend patterns across the calendar year guide promotional
+               timing and inventory build-up.
             """
         )
 
@@ -1343,118 +1597,114 @@ elif page == "Data Loading Web App":
         "and Transactions tables in Azure SQL."
     )
 
+    # initialise session state keys used on this page
+    for _k in ("hh_clean", "prod_clean", "tx_clean", "validated"):
+        if _k not in st.session_state:
+            st.session_state[_k] = None
+
     col1, col2, col3 = st.columns(3)
-
     with col1:
-        households_file = st.file_uploader(
-            "Upload Households CSV",
-            type=["csv"],
-            key="households_upload"
-        )
-
+        households_file = st.file_uploader("Upload Households CSV", type=["csv"], key="households_upload")
     with col2:
-        products_file = st.file_uploader(
-            "Upload Products CSV",
-            type=["csv"],
-            key="products_upload"
-        )
-
+        products_file = st.file_uploader("Upload Products CSV", type=["csv"], key="products_upload")
     with col3:
-        transactions_file = st.file_uploader(
-            "Upload Transactions CSV",
-            type=["csv"],
-            key="transactions_upload"
-        )
+        transactions_file = st.file_uploader("Upload Transactions CSV", type=["csv"], key="transactions_upload")
 
-    if households_file and products_file and transactions_file:
-        st.success("All three files uploaded. Ready to validate and load.")
+    # clear cached validation when files change
+    if not (households_file and products_file and transactions_file):
+        st.session_state["validated"] = None
+        st.info("Please upload all three CSV files to continue.")
+    else:
+        st.success("All three files uploaded. Ready to validate.")
 
         if st.button("Validate Files", type="primary"):
             try:
-                households_file.seek(0)
-                products_file.seek(0)
-                transactions_file.seek(0)
-
-                households_preview = clean_households_uploaded(households_file)
-                products_preview = clean_products_uploaded(products_file)
-                transactions_preview = clean_transactions_uploaded(transactions_file)
-
-                st.subheader("Validation Summary")
-
-                v1, v2, v3 = st.columns(3)
-                v1.metric("Households Rows", f"{len(households_preview):,}")
-                v2.metric("Products Rows", f"{len(products_preview):,}")
-                v3.metric("Transactions Rows", f"{len(transactions_preview):,}")
-
-                if len(transactions_preview) >= 10000:
-                    st.success("Transaction requirement satisfied: 10K+ records available.")
-                else:
-                    st.error("Transactions file has fewer than 10K records.")
-
-                st.subheader("Households Preview")
-                st.dataframe(households_preview.head(10), use_container_width=True)
-
-                st.subheader("Products Preview")
-                st.dataframe(products_preview.head(10), use_container_width=True)
-
-                st.subheader("Transactions Preview")
-                st.dataframe(transactions_preview.head(10), use_container_width=True)
-
-            except Exception as e:
-                st.error("File validation failed.")
-                st.exception(e)
-
-        st.markdown("---")
-
-        confirm_reload = st.checkbox(
-            "I understand this will replace the current Azure SQL tables."
-        )
-
-        if confirm_reload:
-            if st.button("Load Uploaded Data to Azure SQL", type="primary"):
-                try:
+                with st.spinner("Validating files..."):
                     households_file.seek(0)
                     products_file.seek(0)
                     transactions_file.seek(0)
 
-                    with st.spinner("Cleaning uploaded files..."):
-                        households_clean = clean_households_uploaded(households_file)
-                        products_clean = clean_products_uploaded(products_file)
-                        transactions_clean = clean_transactions_uploaded(transactions_file)
+                    hh = clean_households_uploaded(households_file)
+                    prod = clean_products_uploaded(products_file)
+                    tx = clean_transactions_uploaded(transactions_file)
 
-                    with st.spinner("Loading data into Azure SQL. This may take several minutes..."):
+                st.session_state["hh_clean"] = hh
+                st.session_state["prod_clean"] = prod
+                st.session_state["tx_clean"] = tx
+                st.session_state["validated"] = True
+
+            except Exception as e:
+                st.session_state["validated"] = False
+                st.error("File validation failed.")
+                st.exception(e)
+
+        if st.session_state.get("validated"):
+            hh = st.session_state["hh_clean"]
+            prod = st.session_state["prod_clean"]
+            tx = st.session_state["tx_clean"]
+
+            st.subheader("Validation Summary")
+            v1, v2, v3 = st.columns(3)
+            v1.metric("Households Rows", f"{len(hh):,}")
+            v2.metric("Products Rows", f"{len(prod):,}")
+            v3.metric("Transactions Rows", f"{len(tx):,}")
+
+            if len(tx) >= 10000:
+                st.success("Transaction requirement satisfied: 10K+ records.")
+            else:
+                st.error("Transactions file has fewer than 10K records.")
+
+            with st.expander("Preview cleaned data"):
+                st.subheader("Households")
+                st.dataframe(hh.head(10), use_container_width=True)
+                st.subheader("Products")
+                st.dataframe(prod.head(10), use_container_width=True)
+                st.subheader("Transactions")
+                st.dataframe(tx.head(10), use_container_width=True)
+
+            st.markdown("---")
+
+            confirm_reload = st.checkbox("I understand this will replace the current Azure SQL tables.")
+
+            if confirm_reload:
+                if st.button("Load Uploaded Data to Azure SQL", type="primary"):
+                    try:
+                        status_box = st.empty()
+
+                        def _update_status(msg):
+                            status_box.info(msg)
+
                         load_uploaded_data_to_sql(
-                            households_clean,
-                            products_clean,
-                            transactions_clean
+                            st.session_state["hh_clean"],
+                            st.session_state["prod_clean"],
+                            st.session_state["tx_clean"],
+                            status_fn=_update_status
                         )
 
-                    st.success("Uploaded data successfully loaded into Azure SQL.")
+                        status_box.empty()
+                        st.success("Data successfully loaded into Azure SQL.")
 
-                    st.subheader("New Row Counts")
+                        counts_query = """
+                            SELECT 'Households' AS table_name, COUNT(*) AS row_count FROM dbo.Households
+                            UNION ALL
+                            SELECT 'Products' AS table_name, COUNT(*) AS row_count FROM dbo.Products
+                            UNION ALL
+                            SELECT 'Transactions' AS table_name, COUNT(*) AS row_count FROM dbo.Transactions;
+                        """
+                        st.subheader("New Row Counts")
+                        st.dataframe(run_query(counts_query), use_container_width=True)
 
-                    counts_query = """
-                        SELECT 'Households' AS table_name, COUNT(*) AS row_count FROM dbo.Households
-                        UNION ALL
-                        SELECT 'Products' AS table_name, COUNT(*) AS row_count FROM dbo.Products
-                        UNION ALL
-                        SELECT 'Transactions' AS table_name, COUNT(*) AS row_count FROM dbo.Transactions;
-                    """
+                        st.info(
+                            "Next step: Go to the Search Household Data page and search for "
+                            "HSHD_NUM = 10 to confirm the updated data is working."
+                        )
 
-                    counts_df = run_query(counts_query)
-                    st.dataframe(counts_df, use_container_width=True)
+                        # clear validated state so user must re-validate for another load
+                        st.session_state["validated"] = None
 
-                    st.info(
-                        "Next step: Go to the Search Household Data page and search for HSHD_NUM = 10 "
-                        "to confirm the updated data is working."
-                    )
-
-                except Exception as e:
-                    st.error("Data load failed.")
-                    st.exception(e)
-
-    else:
-        st.info("Please upload all three files to continue.")
+                    except Exception as e:
+                        st.error("Data load failed.")
+                        st.exception(e)
 
 
 # ---------------------------------------------------------
